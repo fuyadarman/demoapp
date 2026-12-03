@@ -1,0 +1,199 @@
+name: Flutter Build
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+env:
+  ACTIONS_AUDIT_NODE_VERSION: 'false'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Ensure Android & Web Platforms Exist
+        run: |
+          # pencode-flutter-gradle-fix-v2
+          if [ ! -d "android" ] || ( [ ! -f "android/settings.gradle" ] && [ ! -f "android/settings.gradle.kts" ] ); then
+            flutter create --platforms=android --no-pub .
+          fi
+          rm -rf /tmp/_flutter_android_skel
+          flutter create --platforms=android --no-pub --project-name pencode_skel /tmp/_flutter_android_skel
+          mkdir -p android/gradle/wrapper
+          if [ ! -f "android/gradlew" ]; then
+            cp /tmp/_flutter_android_skel/android/gradlew android/gradlew
+            cp /tmp/_flutter_android_skel/android/gradlew.bat android/gradlew.bat 2>/dev/null || true
+          fi
+          if [ ! -f "android/gradle/wrapper/gradle-wrapper.jar" ]; then
+            cp -f /tmp/_flutter_android_skel/android/gradle/wrapper/* android/gradle/wrapper/
+          fi
+          python3 - << 'PYEOF'
+          import os, re, shutil
+
+          def parse_ver(v):
+              return tuple(int(x) for x in v.split(".") if x.isdigit())
+
+          skel = "/tmp/_flutter_android_skel/android"
+          skel_gradle_ver = "9.3.1"
+          skel_dist_url = r"https\://services.gradle.org/distributions/gradle-9.3.1-all.zip"
+          skel_wp = os.path.join(skel, "gradle/wrapper/gradle-wrapper.properties")
+          if os.path.isfile(skel_wp):
+              with open(skel_wp, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      if line.strip().startswith("distributionUrl="):
+                          skel_dist_url = line.strip().split("=", 1)[1]
+                          mg = re.search(r'gradle-([0-9]+\.[0-9]+(?:\.[0-9]+)?)-', skel_dist_url)
+                          if mg:
+                              skel_gradle_ver = mg.group(1)
+                          break
+
+          skel_agp_ver = None
+          skel_kt_ver = None
+          for sp in [os.path.join(skel, "settings.gradle.kts"), os.path.join(skel, "settings.gradle")]:
+              if os.path.isfile(sp):
+                  with open(sp, "r", encoding="utf-8", errors="ignore") as f:
+                      stxt = f.read()
+                  ma = re.search(r'com\.android\.application["\']?\s*(?:\)?\s*version\s*)?["\']([0-9]+\.[0-9]+(?:\.[0-9]+)?)', stxt)
+                  mk = re.search(r'org\.jetbrains\.kotlin\.android["\']?\s*(?:\)?\s*version\s*)?["\']([0-9]+\.[0-9]+(?:\.[0-9]+)?)', stxt)
+                  if ma:
+                      skel_agp_ver = ma.group(1)
+                  if mk:
+                      skel_kt_ver = mk.group(1)
+                  break
+
+          wrap_props = "android/gradle/wrapper/gradle-wrapper.properties"
+          upgraded_gradle = False
+          if not os.path.isfile(wrap_props):
+              shutil.copy2(skel_wp, wrap_props)
+              upgraded_gradle = True
+          else:
+              with open(wrap_props, "r", encoding="utf-8", errors="ignore") as f:
+                  wp = f.read()
+              m = re.search(r'gradle-([0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?:all|bin)\.zip', wp)
+              if not m or parse_ver(m.group(1)) < parse_ver(skel_gradle_ver):
+                  new_wp = re.sub(r'distributionUrl=.*', lambda _m: "distributionUrl=" + skel_dist_url, wp)
+                  with open(wrap_props, "w", encoding="utf-8") as f:
+                      f.write(new_wp)
+                  upgraded_gradle = True
+                  print(f"Upgraded Gradle wrapper to {skel_gradle_ver}")
+
+          if upgraded_gradle:
+              for fname in ["gradlew", "gradlew.bat"]:
+                  src_f = os.path.join(skel, fname)
+                  if os.path.isfile(src_f):
+                      shutil.copy2(src_f, os.path.join("android", fname))
+              jar_src = os.path.join(skel, "gradle/wrapper/gradle-wrapper.jar")
+              if os.path.isfile(jar_src):
+                  shutil.copy2(jar_src, "android/gradle/wrapper/gradle-wrapper.jar")
+
+          for p in ["android/settings.gradle", "android/settings.gradle.kts"]:
+              if os.path.isfile(p):
+                  with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                      txt = f.read()
+                  orig = txt
+                  if skel_agp_ver:
+                      def up_agp(m):
+                          cur = m.group(2)
+                          return m.group(1) + (skel_agp_ver if parse_ver(cur) < parse_ver(skel_agp_ver) else cur) + m.group(3)
+                      txt = re.sub(
+                          r'(com\.android\.application["\']\s*\)?\s*version\s*["\'])([0-9]+\.[0-9]+(?:\.[0-9]+)?)(["\'])',
+                          up_agp,
+                          txt
+                      )
+                  if skel_kt_ver:
+                      def up_kt(m):
+                          cur = m.group(2)
+                          return m.group(1) + (skel_kt_ver if parse_ver(cur) < parse_ver(skel_kt_ver) else cur) + m.group(3)
+                      txt = re.sub(
+                          r'(org\.jetbrains\.kotlin\.android["\']\s*\)?\s*version\s*["\'])([0-9]+\.[0-9]+(?:\.[0-9]+)?)(["\'])',
+                          up_kt,
+                          txt
+                      )
+                  if txt != orig:
+                      with open(p, "w", encoding="utf-8") as f:
+                          f.write(txt)
+                      print(f"Aligned {p} plugin versions (AGP={skel_agp_ver}, Kotlin={skel_kt_ver})")
+
+          root_bg = "android/build.gradle"
+          if os.path.isfile(root_bg):
+              with open(root_bg, "r", encoding="utf-8", errors="ignore") as f:
+                  bg = f.read()
+              if "rootProject.buildDir" in bg:
+                  new_bg = re.sub(
+                      r'rootProject\.buildDir\s*=.*',
+                      'def newBuildDir = rootProject.layout.buildDirectory.dir("../../build").get()\nrootProject.layout.buildDirectory.set(newBuildDir)',
+                      bg
+                  )
+                  new_bg = re.sub(
+                      r'project\.buildDir\s*=.*',
+                      'def newSubprojectBuildDir = newBuildDir.dir(project.name)\n    project.layout.buildDirectory.set(newSubprojectBuildDir)',
+                      new_bg
+                  )
+                  new_bg = new_bg.replace("delete rootProject.buildDir", "delete rootProject.layout.buildDirectory")
+                  with open(root_bg, "w", encoding="utf-8") as f:
+                      f.write(new_bg)
+
+          app_bg = "android/app/build.gradle"
+          if skel_agp_ver and parse_ver(skel_agp_ver) >= (9, 0) and os.path.isfile(app_bg):
+              with open(app_bg, "r", encoding="utf-8", errors="ignore") as f:
+                  abg = f.read()
+              orig_abg = abg
+              abg = re.sub(r'\bcompileSdkVersion\b', 'compileSdk', abg)
+              abg = re.sub(r'\bminSdkVersion\b', 'minSdk', abg)
+              abg = re.sub(r'\btargetSdkVersion\b', 'targetSdk', abg)
+              if abg != orig_abg:
+                  with open(app_bg, "w", encoding="utf-8") as f:
+                      f.write(abg)
+          PYEOF
+          rm -rf /tmp/_flutter_android_skel
+          chmod +x android/gradlew || true
+          if [ ! -d "web" ] || [ ! -f "web/index.html" ]; then
+            flutter create --platforms=web --no-pub .
+          fi
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Build APK
+        run: |
+          if ! flutter build apk --release --no-tree-shake-icons; then
+            echo "Release APK build failed; trying debug APK..."
+            flutter build apk --debug --no-tree-shake-icons
+          fi
+          mkdir -p _apk_out
+          find build/app/outputs/flutter-apk -maxdepth 2 -name "*.apk" -exec cp {} _apk_out/ \;
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: _apk_out/*.apk
+
+      - name: Build Flutter Web Preview (web-dist)
+        id: build_web
+        continue-on-error: true
+        run: flutter build web --release --base-href=/ --no-tree-shake-icons
+
+      - name: Upload Web Preview Artifact
+        if: steps.build_web.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: build/web/
+          if-no-files-found: ignore
